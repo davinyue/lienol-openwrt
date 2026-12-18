@@ -1,6 +1,7 @@
 #!/bin/sh
 
 . /usr/bin/pushbot/package_manager.sh
+. /usr/bin/pushbot/bark.sh
 
 # 读取设置文件
 function get_config(){
@@ -22,6 +23,8 @@ function read_config(){
 	"up_timeout" "down_timeout" "timeout_retry_count" "thread_num" "soc_code" "pve_host" "pve_port"\
 	"err_enable" "err_sheep_enable" "err_device_aliases" "network_err_event" "system_time_event" "autoreboot_time" "network_restart_time" "public_ip_event" "public_ip_retry_count" \
 	"jsonpath" "dd_webhook" "we_webhook" "pp_token" "pp_channel" "pp_webhook" "pp_topic_enable" "pp_topic" "fs_webhook" "pushdeer_key" "pushdeer_srv_enable" "pushdeer_srv" "bark_srv_enable" "bark_srv" "bark_token" "bark_sound" "bark_icon" "bark_icon_enable" "bark_level" "ntfy_srv_enable" "ntfy_server" "ntfy_topic" "ntfy_token_enable" "ntfy_token" "ntfy_priority" "gotify_server" "gotify_token" "gotify_priority" "wxpusher_app_token" "wxpusher_uids_enable" "wxpusher_uids" "wxpusher_topics_enable" "wxpusher_topics" \
+	"bark_volume" "bark_call" "bark_url" "bark_archive" "bark_report_level" "bark_report_group" "bark_report_ttl" "bark_report_id" \
+	"bark_encryption" "bark_encryption_key" "bark_basic_enable" "bark_basic_user" "bark_basic_password" \
 	"font_title" "font_success" "font_fail" "font_client" "font_module"
 	
 	# WxPusher: 根据 enable 状态处理数组，未 enable 的直接设为空数组
@@ -100,15 +103,17 @@ function read_config(){
 	[ -z "$up_timeout" ] || [ "$up_timeout" -eq "0" ] && up_timeout="2"
 	[ -z "$down_timeout" ] || [ "$down_timeout" -eq "0" ] && down_timeout="20";down_timeout=`expr ${down_timeout} / 2 + 1`
 	[ -z "$timeout_retry_count" ] && timeout_retry_count="2";[ "$timeout_retry_count" -eq "0" ] && timeout_retry_count="1"
-	[ ! -z "$bark_token" ] && [ -z "$bark_srv" ] && bark_srv="https://api.day.app"
+	[ "${jsonpath##*/}" != "bark.json" ] && [ -n "$bark_token" ] && [ -z "$bark_srv" ] && bark_srv="https://api.day.app"
 	[ ! -z "$pushdeer_key" ] && [ -z "$pushdeer_srv" ] && pushdeer_srv="https://api2.pushdeer.com"
 	
 # 字符串读取
 	str_title_start=`/usr/bin/jq -r '.str_title_start' ${jsonpath}`
 	str_title_end=`/usr/bin/jq -r '.str_title_end' ${jsonpath}`
 	# 命令替换会剥离尾随换行; json 值为纯换行(如 ntfy 的 "\n")时会被剥成空, 加哨兵 X 保护
-	str_linefeed=`/usr/bin/jq -r '.str_linefeed' ${jsonpath}; printf X`
-	str_splitline=`/usr/bin/jq -r '.str_splitline' ${jsonpath}; printf X`
+	local jq_string=-r
+	[ "${jsonpath##*/}" = "bark.json" ] && jq_string=-j
+	str_linefeed=`/usr/bin/jq "$jq_string" '.str_linefeed' ${jsonpath}; printf X`
+	str_splitline=`/usr/bin/jq "$jq_string" '.str_splitline' ${jsonpath}; printf X`
 	str_linefeed="${str_linefeed%X}"
 	str_splitline="${str_splitline%X}"
 	str_space=`/usr/bin/jq -r '.str_space' ${jsonpath}`
@@ -385,6 +390,10 @@ table_grid_wrap() {
 
 # 推送
 function diy_send(){
+	if [ "${3##*/}" = "bark.json" ]; then
+		bark_send "$1" "$2" event
+		return $?
+	fi
 	# ntfy: 纯文本消息(body=内容) + Title/Priority/Token headers(移动端不渲染 markdown, 用纯文本)
 	if ( echo "${3}"|grep -q "ntfy" ); then
 		# topic 固定使用设备名称(device_name)
@@ -395,11 +404,20 @@ function diy_send(){
 		[ -z "$ntfy_url" ] && return 1
 		local ntfy_msg=`echo "$2"|sed 's/\*\*//g; s/<font[^>]*>//g; s/<\/font>//g'`
 		local ntfy_ct=`/usr/bin/jq -r '.content_type' ${3}` 2>/dev/null; [ -z "$ntfy_ct" ] && local ntfy_ct="text/plain"
-		local ntfy_extra=""
-		[ ! -z "$ntfy_token" ] && local ntfy_extra="-H \"Authorization: Bearer ${ntfy_token}\""
-		[ ! -z "$ntfy_priority" ] && [ "$ntfy_priority" != "default" ] && local ntfy_extra="${ntfy_extra} -H \"Priority: ${ntfy_priority}\""
-		curl -s -m 15 --fail -H "Title: ${1}" -H "Content-Type: ${ntfy_ct}" ${ntfy_extra} -d "${ntfy_msg}" "${ntfy_url}"
-		return $?
+		# 可选头用 set -- 逐条拼进位置参数再整体交给 curl。
+		# 不能存进字符串变量再未加引号展开：变量值里的转义引号不会被二次解析，
+		# 按空格切词后 -H 的值被切碎（如 `"Authorization:` / `Bearer` / `token"`），
+		# 头损坏导致 ntfy 401，启用 token 时必现。
+		set -- -H "Title: ${1}" -H "Content-Type: ${ntfy_ct}"
+		[ -n "$ntfy_token" ] && set -- "$@" -H "Authorization: Bearer ${ntfy_token}"
+		[ -n "$ntfy_priority" ] && [ "$ntfy_priority" != "default" ] && set -- "$@" -H "Priority: ${ntfy_priority}"
+		# 先声明局部变量再单独赋值：local x=$(cmd) 会把 $? 吃成 local 自身的退出码
+		local ntfy_http ntfy_rc
+		ntfy_http=$(curl -s -m 15 --fail -o /dev/null -w '%{http_code}' "$@" -d "${ntfy_msg}" "${ntfy_url}")
+		ntfy_rc=$?
+		# 失败时记真实 HTTP 状态码（连接层失败为 000），区分 401 鉴权 / 5xx 服务端 / 网络不通
+		[ $ntfy_rc -ne 0 ] && echo "`date "+%Y-%m-%d %H:%M:%S"` 【！！！】ntfy 推送失败 HTTP_CODE=${ntfy_http} rc=${ntfy_rc}" >> ${logfile}
+		return $ntfy_rc
 	fi
 	# gotify: 自建服务器推送(调试中), X-Gotify-Key 认证 + JSON body
 	if ( echo "${3}"|grep -q "gotify" ); then
@@ -612,8 +630,30 @@ function getip(){
 		local hostIP=`get_hostipv4`
 		echo $hostIP
 	elif [ $1 == "wanipv6" ] ;then
-		[ ! -z "$ipv6_interface" ] && local wanIPv6=$(ip addr show ${ipv6_interface}|grep -v deprecated|grep -A1 'inet6 [^f:]'|sed -nr ':a;N;s#^ +inet6 ([a-f0-9:]+)/.+? scope global .*? valid_lft ([0-9]+sec) .*#\2 \1#p;ta'|sort -nr|head -n1|awk '{print $2}')
-		[ -z "$ipv6_interface" ] && local wanIPv6=$(ip addr show|grep -v deprecated|grep -A1 'inet6 [^f:]'|sed -nr ':a;N;s#^ +inet6 ([a-f0-9:]+)/.+? scope global .*? valid_lft ([0-9]+sec) .*#\2 \1#p;ta'|sort -nr|head -n1|awk '{print $2}')
+		local wanIPv6=$(
+			ip -6 -o addr show ${ipv6_interface:+dev "$ipv6_interface"} scope global |
+				awk '
+					$3 != "inet6" || $4 ~ /^[f:]/ { next }
+					{
+						split($4, address, "/")
+						for (i = 5; i < NF; i++) {
+							if ($i ~ /^(deprecated|tentative|dadfailed)$/) break
+							if ($i != "valid_lft") continue
+							lifetime = $(i + 1)
+							# iproute2 displays the 32-bit infinite lifetime as forever.
+							if (lifetime == "forever") lifetime = 4294967295
+							else if (lifetime !~ /^[0-9]+sec$/) break
+							lifetime += 0
+							if (lifetime > best_lifetime ||
+							    (lifetime == best_lifetime && address[1] > best_address)) {
+								best_lifetime = lifetime
+								best_address = address[1]
+							}
+							break
+						}
+					}
+					END { if (best_address != "") print best_address }'
+		)
 		[ -z "$wanIPv6" ] && echo "获取失败" && return
 		echo "$wanIPv6"
 	elif [ $1 == "hostipv6" ] ;then
@@ -670,14 +710,29 @@ function getmac(){
 	echo "$tmp_mac"
 }
 
+# 普通名称不必启动 grep，含占位符的仍按原来的词边界判断。
+function is_known_name(){
+	case "$1" in
+		'') return 1 ;;
+		*unknown*|*'*'*) ! echo "$1" | grep -q -w "unknown\|*" ;;
+		*) return 0 ;;
+	esac
+}
+
 # 查询主机名
 function getname(){
-	[ -z "$tmp_name" ] && local tmp_name=`echo "$device_aliases"|grep -i $2|awk '{print $2}'|grep -v "^$"|sort -u|head -n1`
+	if [ -z "$tmp_name" ] && [ -n "$device_aliases" ] && [ -n "$2" ]; then
+		# 一次完成忽略大小写的匹配与去重取首项。加前缀使纯数字别名也按字符串排序。
+		local tmp_name=$(echo "$device_aliases" | awk -v mac="$2" '
+			BEGIN { mac = tolower(mac) }
+			$2 != "" && index(tolower($0), mac) && (name == "" || ("x" $2) < ("x" name)) { name = $2 }
+			END { print name }')
+	fi
 	[ -f "${dir}ipAddress" ] && [ -z "$tmp_name" ] && local tmp_name=`cat ${dir}ipAddress|grep -w ${1}|awk '{print $3}'|grep -v "^$"|sort -u|head -n1`
 	[ -f "${dir}tmp_downlist" ] && [ -z "$tmp_name" ] && local tmp_name=`cat ${dir}tmp_downlist|grep -w ${1}|awk '{print $3}'|grep -v "^$"|sort -u|head -n1`
-	( ! echo "$tmp_name"|grep -q -w "unknown\|*" ) && [ ! -z "$tmp_name" ] && echo "$tmp_name" && return || unset tmp_name # 为unknown时重新读取
+	is_known_name "$tmp_name" && echo "$tmp_name" && return || unset tmp_name
 	[ -f "/var/dhcp.leases" ] && [ -z "$tmp_name" ] && local tmp_name=`cat /var/dhcp.leases|grep -w ${1}|awk '{print $4}'|grep -v "^$"|sort -u|head -n1`
-	( ! echo "$tmp_name"|grep -q -w "unknown\|*" ) && [ ! -z "$tmp_name" ] && echo "$tmp_name" && return || unset tmp_name # 为unknown时重新读取
+	is_known_name "$tmp_name" && echo "$tmp_name" && return || unset tmp_name
 	[ -z "$dhcp_config" ] && dhcp_config=`uci show dhcp|grep "ip\|mac\|name"`
 	for dhcp_config_str in "host" "domain"; do
 		local dhcp_ip_n=`echo "$dhcp_config"|grep -w ^dhcp.@${dhcp_config_str}.*ip=.${1}|sed -nr 's#^dhcp.(.*).ip.*#\1#gp'` 2>/dev/null
@@ -686,7 +741,7 @@ function getname(){
 		[ ! -z "$dhcp_mac_n" ] && [ -z "$tmp_name" ] && local tmp_name=`uci get dhcp.${dhcp_ip_n}.name` 2>/dev/null
 		[ ! -z "$tmp_name" ] && break
 	done
-	( ! echo "$tmp_name"|grep -q -w "unknown\|*" ) && [ ! -z "$tmp_name" ] && echo "$tmp_name" && return || unset tmp_name # 为unknown时重新读取
+	is_known_name "$tmp_name" && echo "$tmp_name" && return || unset tmp_name
 	[ -f "$oui_base" ] && local tmp_name=$(cat $oui_base|grep -i $(echo "$2"|cut -c 1,2,4,5,7,8)|sed -nr 's#^.*16)..(.*)#\1#gp'|sed 's/ /_/g')
 	[ ! -z "$oui_data" ] && [ "$oui_data" -eq "4" ] && local tmp_name=$(curl -sS "https://standards-oui.ieee.org/oui/oui.txt"|grep -i $(echo "$2"|cut -c 1,2,4,5,7,8)|sed -nr 's#^.*16)..(.*)#\1#gp'|sed 's/ /_/g')
 	[ -z "$tmp_name" ] && local tmp_name="unknown"
@@ -711,12 +766,21 @@ function getinterface(){
 function getping(){
 	[ "$iw_version" ] && local wlan_online=`iw dev ${ip_interface} station dump|grep -i -w ${ip_mac}|grep Station` >/dev/null 2>&1
 	[ "$wlan_online" ] && return 0
-	for i in `seq 1 ${3}`; do
-		( ! echo "$ip_ms"|grep -q "ms" ) && local ip_ms=$( arping -I `cat /proc/net/arp|grep -w ${1}|awk '{print $6}'|grep -v "^$"|sort -u|head -n1` -c 20 -f -w ${2} $1 ) 2>/dev/null
-		( ! echo "$ip_ms"|grep -q "ms" ) && local ip_ms=`ping -c 5 -w ${2} ${1}|grep -v '100% packet loss'` 2>/dev/null
-		( ! echo "$ip_ms"|grep -q "ms" ) && sleep 1
+	# 保留首次探测前对已有 ip_ms 的判断。
+	case "$ip_ms" in *ms*) return 0 ;; esac
+	# 主循环为同一批设备共享重试序列，单独调用时仍按第三个参数生成。
+	for i in ${probe_attempts:-$(seq 1 "$3")}; do
+		# 接口可能在重试期间变化。多个匹配时仍按原 sort -u 的顺序取第一个。
+		local dev=$(grep -w "$1" /proc/net/arp | awk '
+			$6 != "" && (dev == "" || ("x" $6) < ("x" dev)) { dev = $6 }
+			END { print dev }')
+		local ip_ms=$(arping -I $dev -c 20 -f -w "$2" "$1") 2>/dev/null
+		case "$ip_ms" in *ms*) return 0 ;; esac
+		local ip_ms=`ping -c 5 -w ${2} ${1}|grep -v '100% packet loss'` 2>/dev/null
+		case "$ip_ms" in *ms*) return 0 ;; esac
+		sleep 1
 	done
-	( echo "$ip_ms"|grep -q "ms" )
+	return 1
 }
 
 # CPU 占用率
@@ -729,11 +793,55 @@ function getcpu(){
 
 # 获取SOC温度 （取所有传感器温度最大值）
 function soc_temp(){
+	if [ "$soc_code" = "pve" ]; then
+		pve_temp
+		return
+	fi
 	[ -z "$soc_code" ] && local soctemp=`sensors 2>/dev/null|grep °C|sed -nr 's#^.*:.*\+(.*)°C .*#\1#gp'|sort -nr|head -n1`
-	[ -z "$soc_code" ] && [ -z "$soctemp" ] && local soctemp=`cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null|sort -nr|head -n1|cut -c-2`
-	[ "$soc_code" == "pve" ] && [ ! -z "$pve_host" ] && local soctemp=`ssh -i ~/.ssh/id_rsa root@${pve_host} -p ${pve_port} sensors 2>/dev/null|grep °C|sed -nr 's#^.*:.*\+(.*)°C .*#\1#gp'|sort -nr|head -n1`
+	if [ -z "$soc_code" ] && [ -z "$soctemp" ]; then
+		# sysfs 以毫摄氏度为单位，取最高温度后按整数摄氏度输出。
+		cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | awk '
+			/^-?[0-9]+$/ {
+				if (!found || $1 + 0 > highest) highest = $1 + 0
+				found = 1
+			}
+			END { if (!found) exit 1; print int(highest / 1000) }'
+		return
+	fi
 	[ ! -z "$soctemp" ] && echo "$soctemp" && return
 	[ ! -z "$soc_code" ] && eval `echo "$soc_code"` 2>/dev/null
+}
+
+function pve_temp(){
+	local client=ssh readings
+	[ -n "$pve_host" ] || return 1
+	case "$(ssh -V 2>&1)" in
+		OpenSSH_*) ;;
+		*)
+			# 旧版 dbclient 会忽略不支持的 -o 选项并继续连接。
+			if ! ssh -o help 2>&1 | awk '
+				$1 == "BatchMode" { batch = 1 }
+				$1 == "StrictHostKeyChecking" { strict = 1 }
+				END { exit !(batch && strict) }'; then
+				client=/usr/libexec/ssh-openssh
+				[ -x "$client" ] || {
+					echo "$(date '+%Y-%m-%d %H:%M:%S') 【PVE】温度采集需要支持非交互主机密钥校验的 SSH 客户端，请安装 openssh-client" >> "$logfile"
+					return 1
+				}
+			fi
+			;;
+	esac
+	readings=$(timeout -k 2 8 "$client" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+		-i ~/.ssh/id_rsa -p "${pve_port:-22}" "root@$pve_host" sensors </dev/null 2>/dev/null) || return 1
+	printf '%s\n' "$readings" | awk -F ':[[:space:]]*' '
+		$2 ~ /^[+-]?[0-9]+([.][0-9]+)?°C([[:space:]]|$)/ {
+			value = $2
+			sub(/°C.*/, "", value)
+			sub(/^[+]/, "", value)
+			if (!found || value + 0 > highest + 0) highest = value
+			found = 1
+		}
+		END { if (!found) exit 1; print highest }'
 }
 
 # 流量数据查询（数据源由全局变量 traffic_source 决定，启动时一次性探测）
@@ -946,7 +1054,9 @@ function rand(){
 
 # 在线设备列表
 function pushbot_first(){
+	local probe_attempts
 	[ -f "${dir}ipAddress" ] && local IPLIST=`cat ${dir}ipAddress|awk '{print $1}'|grep -v "^$"|sort -u`
+	[ -z "$IPLIST" ] || probe_attempts=$(seq 1 "$timeout_retry_count")
 	for ip in $IPLIST; do
 		read -t 15 -u 5
 		{
@@ -956,7 +1066,15 @@ function pushbot_first(){
 	done
 	wait
 	unset ip IPLIST
-	local IPLIST=`cat /proc/net/arp|grep "0x2\|0x6"|awk '{print $1}'|grep -v "^169.254."|grep -v "^$"|sort -u|grep -oE '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'`
+	probe_attempts=1
+	# down 可能刚将设备移入离线缓存，必须按更新后的列表筛选，保留同轮恢复的机会。
+	local IPLIST=$(awk -v online="${dir}ipAddress" '
+		BEGIN {
+			while ((getline < online) > 0) seen[$1] = 1
+			close(online)
+		}
+		/0x2|0x6/ && $1 != "" && $1 !~ /^169.254./ && !($1 in seen) { print $1 }
+	' /proc/net/arp | sort -u | grep -oE '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}')
 	for ip in $IPLIST; do
 		read -t 15 -u 5
 		{
@@ -974,7 +1092,7 @@ function pushbot_cron(){
 	function re_cron(){
 		# 不再 stop/start cron：该操作在高频执行时存在竞态（stop 后 start 失败
 		# → procd 服务对象被删除 → crond 永久死亡 → 所有定时任务静默失效，
-		# 已实测 6/14 台因此挂掉）。busybox crond 每分钟检测 crontab mtime
+		# 实测确会因此挂掉）。busybox crond 每分钟检测 crontab mtime
 		# 自动重读，改写 crontab 后无需任何重启动作。
 		:
 	}
@@ -1431,18 +1549,43 @@ function up(){
 	LockFile unlock
 }
 
+# 只复用唯一且完整的在线记录。grep -w 还可能命中其他行的设备名。
+function read_online_device(){
+	local row addr since extra
+	[ -z "$tmp_mac$tmp_name" ] || return 1
+	row=$(grep -w "$1" "${dir}ipAddress") || return 1
+	read -r addr ip_mac ip_name since ip_interface extra <<EOF
+$row
+EOF
+	[ -n "$ip_interface" ] && [ "$row" = "$1 $ip_mac $ip_name $since $ip_interface" ] || return 1
+	case "$ip_name" in -*|*unknown*|*'*'*) return 1 ;; esac
+	return 0
+}
+
 # 检测设备离线
 function down(){
-	local ip_mac=`getmac $1`
-	local ip_name=`getname ${1} ${ip_mac}`
-	local ip_interface=`getinterface ${ip_mac}`
+	local ip_mac ip_name ip_interface refresh=1
+	if read_online_device "$1"; then
+		local cached_name="$ip_name"
+		if [ -n "$device_aliases" ] && echo "$device_aliases" | grep -iq "$ip_mac"; then
+			ip_name=$(getname "$1" "$ip_mac")
+		fi
+		[ "$ip_name" = "$cached_name" ] && refresh=0
+	else
+		ip_mac=$(getmac "$1")
+		ip_name=$(getname "$1" "$ip_mac")
+	fi
+	# 同一 MAC 可能对应多个接口，无线探测和重写记录时沿用原来的选择顺序。
+	if [ -n "$iw_version" ] || [ "$refresh" = "1" ]; then
+		ip_interface=$(getinterface "$ip_mac")
+	fi
 	getping ${1} ${down_timeout} ${timeout_retry_count};local ping_online=$?
 	if [ "$ping_online" -eq "1" ]; then
 		LockFile lock
 		[ ! -f "${dir}send_enable.lock" ] && cat ${dir}ipAddress|grep -w ${1}|grep -v "^$"|sort -u|head -n1 >> ${dir}tmp_downlist
 		sed -i "/^${1} /d" ${dir}ipAddress
 		LockFile unlock
-	else
+	elif [ "$refresh" = "1" ]; then
 		local tmp_name=`cat ${dir}ipAddress|grep -w ${1}|awk '{print $3}'|grep -v "^$"|sort -u|head -n1`
 		if [ "$ip_name" != "$tmp_name" ]; then
 			LockFile lock
@@ -1553,17 +1696,18 @@ function current_device(){
 # 检测 cpu 状态
 function cpu_load(){
 	if [ ! -z "$temperature_enable" ] && [ "$temperature_enable" -eq "1" ] && [ ! -z "$temperature" ]; then
-		[ -z "$temperature_time" ] && temperature_time=`date +%s`
 		local cpu_wendu=`soc_temp`;
-		[ -z "$cpu_wendu" ] && echo "`date "+%Y-%m-%d %H:%M:%S"`  【！！！】无法读取设备温度，请检查命令" >> ${logfile}
-
-		if [ `expr $cpu_wendu \> $temperature` -eq "1" ]; then
+		if [ -z "$cpu_wendu" ]; then
+			echo "`date "+%Y-%m-%d %H:%M:%S"`  【！！！】无法读取设备温度，请检查命令" >> ${logfile}
+			unset temperature_time
+		elif awk -v value="$cpu_wendu" -v limit="$temperature" 'BEGIN { exit !(value + 0 > limit + 0) }'; then
+			[ -n "$temperature_time" ] || temperature_time=$(date +%s)
 			echo "`date "+%Y-%m-%d %H:%M:%S"` 【！！警报！！】 CPU 温度过高: ${cpu_wendu}" >> ${logfile}
 		else
-			temperature_time=`date +%s`
+			unset temperature_time
 		fi
 
-		if [ "$((`date +%s`-$temperature_time))" -ge "300" ] && [ -z "$temperaturecd_time" ]; then
+		if [ -n "$temperature_time" ] && [ "$((`date +%s`-$temperature_time))" -ge "300" ] && [ -z "$temperaturecd_time" ]; then
 			title="CPU 温度过高！"
 			temperaturecd_time=`date +%s`
 			echo "`date "+%Y-%m-%d %H:%M:%S"` ${disturb_text} CPU 温度过高: ${cpu_wendu}" >> ${logfile}
@@ -2585,7 +2729,7 @@ function send(){
 	fi
 	[ ! -z "$1" ] && echo "`date "+%Y-%m-%d %H:%M:%S"` 【测试】开始测试渠道" >> ${logfile} || echo "`date "+%Y-%m-%d %H:%M:%S"` 【定时数据】创建定时任务" >> ${logfile}
 	pushbot_disturb;local send_disturb=$?
-	get_config "send_title" "router_status" "router_temp" "router_wan" "client_list" "google_check_count"
+	get_config "send_title" "router_status" "router_temp" "router_wan" "client_list" "client_list_traffic" "google_check_count"
 
 	[ -z "$send_title" ] && local send_title="路由状态："
 	[ -z "$google_check_count" ] && local google_check_count="3"
@@ -2680,6 +2824,9 @@ function send(){
 
 	if [ -z "$1" ] && [ ! -z "$client_list" ] && [ "$client_list" -eq "1" ]; then
 		wait
+		# 流量列开关：client_list_traffic=0 时不推送总计流量；缺省（空/未设置）视为开，老配置行为不变
+		local show_traffic=1
+		[ "$client_list_traffic" = "0" ] && show_traffic=0
 		local IPLIST=`cat ${dir}ipAddress 2>/dev/null|awk '{print $1}'`
 		[ -f ${dir}ipAddress ] && local logrow=$(grep -c "" ${dir}ipAddress) || local logrow="0"
 		[ "$logrow" -eq "0" ] && local send_content="${send_content}${str_splitline}${str_title_start}${font_fail} 当前无在线设备${font_end}${str_title_end}" || local send_content="${send_content}${str_splitline}${str_title_start}${font_module} 现有在线设备 ${logrow} 台${font_end}${str_title_end}"
@@ -2692,7 +2839,10 @@ function send(){
 			local time1=$(time_for_humans `expr ${time1} - ${time_up}`)
 			local ip_mac=`getmac ${ip}`
 			local ip_name=`getname ${ip} ${ip_mac}`
-			local ip_total=`usage get ${ip_mac}`
+			local ip_total=""
+			if [ "$show_traffic" = "1" ]; then
+				ip_total=`usage get ${ip_mac}`
+			fi
 			if [ "$table_enable" = "1" ]; then
 				[ ! -z "$ip_total" ] && local ip_total="${ip_total}"
 			else
@@ -2701,7 +2851,13 @@ function send(){
 			local ip_name=`cut_str $ip_name 27`
 			if [ "$table_enable" = "1" ]; then
 				# 每个设备 2 行 2 列: 第一行 设备名+流量, 第二行 IP+时长
-				local send_content="${send_content}$(table_rows "${font_client}${ip_name}${font_end}" "${ip_total}" "${ip}" "${time1}")"
+				# 关闭流量后改为单行：md/html 表格无单元格合并能力，保留原两行会留下空单元格，
+				# 故 IP 与在线时长合入同一单元格，格内 <br> 换行显示
+				if [ "$show_traffic" = "1" ]; then
+					local send_content="${send_content}$(table_rows "${font_client}${ip_name}${font_end}" "${ip_total}" "${ip}" "${time1}")"
+				else
+					local send_content="${send_content}$(table_rows "${font_client}${ip_name}${font_end}" "${ip}<br>${time1}")"
+				fi
 			else
 				local send_content="${send_content}${str_linefeed}${str_tab}${font_client}【${ip_name}】${font_end2}  ${ip}${str_linefeed}${str_tab}${ip_total}在线 ${time1}"
 			fi
@@ -2711,18 +2867,26 @@ function send(){
 
 	[ ! -z "$device_name" ] && local send_title="【$device_name】${send_title}"
 	[ -z "$send_content" ] && local send_content="${str_splitline}${str_title_start} 我遇到了一个难题${str_title_end}${str_linefeed}${str_tab}定时发送选项错误，你没有选择需要发送的项目，该怎么办呢${str_splitline}"
-	# 去掉开头 str_splitline 字面(避免与模板"时间后换行"叠加成 3 空行)
-	send_content=$(printf '%s' "$send_content" | sed 's/^\\n\\n---\\n\\n//; s/^\\n\\n//')
-	# 清洗双引号为单引号, 避免 eval echo 展开模板后破坏 JSON(飞书等卡片模板对特殊字符敏感)
-	send_title=`echo "$send_title"|tr '"' "'"`
-	send_content=`echo "$send_content"|tr '"' "'"`
-	device_name=`echo "$device_name"|tr '"' "'"`
+	if [ "${jsonpath##*/}" = "bark.json" ]; then
+		send_content=${send_content#"$str_splitline"}
+	else
+		# 去掉开头 str_splitline 字面，避免与模板的时间换行叠加
+		send_content=$(printf '%s' "$send_content" | sed 's/^\\n\\n---\\n\\n//; s/^\\n\\n//')
+		# 清洗双引号为单引号, 避免 eval echo 展开模板后破坏 JSON(飞书等卡片模板对特殊字符敏感)
+		send_title=`echo "$send_title"|tr '"' "'"`
+		send_content=`echo "$send_content"|tr '"' "'"`
+		device_name=`echo "$device_name"|tr '"' "'"`
+	fi
 	# WxPusher: 检查 uid 和 topics 是否至少有一个
 	if ( echo "${jsonpath}"|grep -q "wxpusher" ) && [ "$wxpusher_uids" = "[]" ] && [ "$wxpusher_topics" = "[]" ]; then
 		echo "`date "+%Y-%m-%d %H:%M:%S"` 【！！！】WxPusher：User IDs 或 Topic IDs 至少填写一个" >> ${logfile}
 		return 1
 	fi
-	[ "$send_disturb" -eq "0" ] && diy_send "${send_title}" "${send_content}" "${jsonpath}" >/dev/null 2>&1
+	if [ "${jsonpath##*/}" = "bark.json" ]; then
+		[ "$send_disturb" -eq "0" ] && bark_send "$send_title" "$send_content" "${1:-report}" >/dev/null 2>&1
+	else
+		[ "$send_disturb" -eq "0" ] && diy_send "$send_title" "$send_content" "$jsonpath" >/dev/null 2>&1
+	fi
 	local send_rc=$?
 	if [ ! -z "$1" ]; then
 		[ $send_rc -ne 0 ] && echo "`date "+%Y-%m-%d %H:%M:%S"` 【！！！】渠道测试失败，请检查网络或设置信息" >> ${logfile} || echo "`date "+%Y-%m-%d %H:%M:%S"` ${disturb_text}渠道测试完成" >> ${logfile}
@@ -2735,8 +2899,25 @@ function send(){
 # 保存脚本参数（函数内 $1 不继承调用者，需全局变量传递）
 SCRIPT_ARG="$1"
 
-# 初始化
-read_config
+# 未选择推送模板时 jq 会读取标准输入，后台采集应直接得到 EOF。
+read_config </dev/null
+
+if [ "$1" = "soc" ]; then
+	# 服务重启可能中断本次读取，先移除上一次测试结果。
+	rm -f "${dir}soc_tmp"
+	reading=$(soc_temp)
+	[ -n "$reading" ] || exit 1
+	printf '%s\n' "$reading" > "${dir}soc_tmp"
+	exit
+fi
+
+if [ "$1" = test ] && [ "${jsonpath##*/}" = bark.json ]; then
+	# A channel test checks delivery without triggering a critical alert or waiting for DND to end.
+	bark_level=passive
+	bark_send "【${device_name:-PushBot}】发送测试" 'Bark 渠道测试' test || exit 1
+	printf 'BARK_TEST:accepted\n'
+	exit 0
+fi
 
 # ── 流量数据源探测（缓存到 /tmp，OpenWrt 重启后重新探测） ──
 function init_traffic_source() {
@@ -2803,7 +2984,7 @@ function init_firewall_mode() {
 }
 
 # 主进程启动或 blacklist 命令时探测
-if [ "$1" != "usage" ] && [ "$1" != "soc" ] && [ "$1" != "client" ] && [ "$1" != "test" ]; then
+if [ "$1" != "usage" ] && [ "$1" != "client" ] && [ "$1" != "test" ]; then
 	init_traffic_source
 	init_firewall_mode
 fi
@@ -2900,7 +3081,6 @@ if [ "$1" ] ;then
 		[ "$pushbot_enable" = "1" ] || exit 0
 		send
 	fi
-	[ $1 == "soc" ] && echo `soc_temp` > ${dir}soc_tmp
 	[ $1 == "client" ] && get_client
 	[ $1 == "test" ] && send test
 	exit
@@ -2934,6 +3114,10 @@ while [ "$pushbot_enable" = "1" ]; do
 	if [ $ipAddress_logrow -ne "0" ]; then
 		online_list=`cat ${dir}ipAddress|awk '{print $2}'|grep -v "^$"|sort -u`
 		for online_mac in $online_list; do
+			if [ -z "$MAC_online_list" ] && [ -z "$MAC_offline_list" ]; then
+				mac_online_status=""
+				continue
+			fi
 			[ ! -z "$online_mac" ] && mac_online_status="`echo "$mark_mac_list"|grep -i $online_mac|grep -v "^$"|sort -u|head -n1`${mac_online_status}"
 		done
 	fi
@@ -2982,10 +3166,12 @@ while [ "$pushbot_enable" = "1" ]; do
 	if [ ! -f "${dir}send_enable.lock" ] && [ ! -z "$title" ] && [ ! -z "$content" ]; then
 		[ ! -z "$device_name" ] && title="【$device_name】$title"
 		( echo "$lite_enable"|grep -q "content" ) && content="$title"
-		# 清洗双引号为单引号，避免 eval echo 展开模板后破坏 JSON（与 send() 一致）
-		title=`echo "$title"|tr '"' "'"`
-		content=`echo "$content"|tr '"' "'"`
-		device_name=`echo "$device_name"|tr '"' "'"`
+		if [ "${jsonpath##*/}" != "bark.json" ]; then
+			# 清洗双引号为单引号，避免 eval echo 展开模板后破坏 JSON（与 send() 一致）
+			title=`echo "$title"|tr '"' "'"`
+			content=`echo "$content"|tr '"' "'"`
+			device_name=`echo "$device_name"|tr '"' "'"`
+		fi
 		# WxPusher: 检查 uid 和 topics 是否至少有一个
 		if ( echo "${jsonpath}"|grep -q "wxpusher" ) && [ "$wxpusher_uids" = "[]" ] && [ "$wxpusher_topics" = "[]" ]; then
 			echo "`date "+%Y-%m-%d %H:%M:%S"` 【！！！】WxPusher：User IDs 或 Topic IDs 至少填写一个" >> ${logfile}
