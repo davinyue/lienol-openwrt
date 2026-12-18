@@ -4,6 +4,7 @@
 /env
 /dl
 /.config
+/.config_x86
 /.config.old
 /.toolchain_build_ver
 /bin
