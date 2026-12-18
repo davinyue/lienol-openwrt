@@ -41,10 +41,10 @@ asus,tuf-ax6000)
 	ucidef_set_led_netdev "wan" "WAN" "mdio-bus:06:white:wan" "eth1" "link tx rx"
 	;;
 comfast,cf-wa933|\
-comfast,cf-wa933-128m)
+comfast,cf-wa933-ubi)
 	ucidef_set_led_netdev "lan1" "lan1" "blue:lan-1" "lan1" "link tx rx"
 	ucidef_set_led_netdev "lan2" "lan2" "blue:lan-2" "lan2" "link tx rx"
-	ucidef_set_led_netdev "wan" "wan" "blue:wan" "eth1" "link tx rx"
+	ucidef_set_led_netdev "wan" "wan" "blue:wan" "wan" "link tx rx"
 	;;
 confiabits,mt7981)
 	ucidef_set_led_netdev "lan1" "lan1" "blue:lan-1" "lan1" "link tx rx"
@@ -70,6 +70,10 @@ bananapi,bpi-r4-poe)
 	;;
 bananapi,bpi-r4-lite)
 	ucidef_set_led_netdev "sfp0" "sfp0" "green:sfp" "sfp0" "link tx rx"
+	;;
+bananapi,bpi-r4-pro-4e)
+	ucidef_set_led_netdev "lan5" "lan5" "mt7530-0:00:yellow" "lan5" "link tx rx"
+	ucidef_set_led_netdev "lan6" "lan6" "mt7530-0:02:yellow" "lan6" "link tx rx"
 	;;
 bananapi,bpi-r4-pro-8x)
 	ucidef_set_led_netdev "lan5" "lan5" "mt7530-0:00:yellow" "lan5" "link tx rx"
@@ -165,6 +169,11 @@ iptime,ax3000sm)
 iptime,ax7800m-6e)
 	ucidef_set_led_netdev "wan" "wan" "mdio-bus:06:blue:wan" "eth1" "link tx rx"
 	;;
+keenetic,kn-1012|\
+netcraze,nc-1012)
+	ucidef_set_led_netdev "wan" "wan" "green:wan" "wan" "link tx rx"
+	ucidef_set_led_netdev "internet" "internet" "green:wan-online" "wan" "link"
+	;;
 keenetic,kn-1812|\
 netcraze,nc-1812)
 	ucidef_set_led_netdev "wlan2g" "WLAN2G" "green:indicator-1" "phy0.0-ap0"
@@ -196,6 +205,12 @@ ltc,vl7m19k)
 	ucidef_set_led_netdev "wlan2g" "WLAN2G" "green:wlan-2ghz" "phy0.0-ap0" "link tx rx"
 	ucidef_set_led_netdev "wlan5g" "WLAN5G" "green:wlan-5ghz" "phy0.1-ap0" "link tx rx"
 	ucidef_set_led_netdev "wlan6g" "WLAN6G" "green:wlan-6ghz" "phy0.2-ap0" "link tx rx"
+	;;
+mercusys,h90x-v1|\
+mercusys,h90x-v1-ubi)
+	ucidef_set_led_netdev "lan-1" "lan-1" "green:lan-1" "lan1" "link tx rx"
+	ucidef_set_led_netdev "lan-2" "lan-2" "green:lan-2" "lan2" "link tx rx"
+	ucidef_set_led_netdev "wan" "wan" "green:wan" "eth1" "link tx rx"
 	;;
 mercusys,mr80x-v3|\
 mercusys,mr85x|\
@@ -350,6 +365,33 @@ smartrg,sdg-8733a)
 	ucidef_set_led_netdev "wan-orange" "WAN" "mdio-bus:08:orange:wan" "wan" "link_100 link_1000"
 	ucidef_set_led_netdev "wan-white" "WAN" "mdio-bus:08:white:wan" "wan" "link_10000"
 	;;
+smartrg,sdg-9000)
+	ucidef_set_led_netdev "lan1-white" "LAN1" "white:lan-1" "lan1" "link_2500"
+	ucidef_set_led_netdev "lan1-green" "LAN1" "green:lan-1" "lan1" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan2-white" "LAN2" "white:lan-2" "lan2" "link_2500"
+	ucidef_set_led_netdev "lan2-green" "LAN2" "green:lan-2" "lan2" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan3-white" "LAN3" "white:lan-3" "lan3" "link_2500"
+	ucidef_set_led_netdev "lan3-green" "LAN3" "green:lan-3" "lan3" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan4-white" "LAN4" "white:lan-4" "lan4" "link_2500"
+	ucidef_set_led_netdev "lan4-green" "LAN4" "green:lan-4" "lan4" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan5-white" "LAN5" "white:lan-5" "lan5" "link_2500"
+	ucidef_set_led_netdev "lan5-green" "LAN5" "green:lan-5" "lan5" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan6-white" "LAN6" "white:lan-6" "lan6" "link_2500"
+	ucidef_set_led_netdev "lan6-green" "LAN6" "green:lan-6" "lan6" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan7-white" "LAN7" "white:lan-7" "lan7" "link_2500"
+	ucidef_set_led_netdev "lan7-green" "LAN7" "green:lan-7" "lan7" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan8-white" "LAN8" "white:lan-8" "lan8" "link_2500"
+	ucidef_set_led_netdev "lan8-green" "LAN8" "green:lan-8" "lan8" "link_10 link_100 link_1000"
+	ucidef_set_led_netdev "lan9-green" "LAN9" "mdio-bus:00:green:lan" "lan9" "link_2500 link_5000"
+	ucidef_set_led_netdev "lan9-orange" "LAN9" "mdio-bus:00:orange:lan" "lan9" "link_100 link_1000"
+	ucidef_set_led_netdev "lan9-white" "LAN9" "mdio-bus:00:white:lan" "lan9" "link_10000"
+	ucidef_set_led_netdev "aux-green" "AUX" "green:mgmt" "aux" "link_1000"
+	ucidef_set_led_netdev "aux-amber" "AUX" "amber:mgmt" "aux" "link_100"
+	ucidef_set_led_netdev "sfp" "SFP" "white:sfp" "wan" "link"
+	ucidef_set_led_netdev "wan-green" "WAN" "mdio-bus:08:green:wan" "wan" "link_2500 link_5000"
+	ucidef_set_led_netdev "wan-orange" "WAN" "mdio-bus:08:orange:wan" "wan" "link_100 link_1000"
+	ucidef_set_led_netdev "wan-white" "WAN" "mdio-bus:08:white:wan" "wan" "link_10000"
+	;;
 teltonika,rutc50)
 	ucidef_set_led_netdev "wan-green" "WAN" "mdio-bus:00:green:wan" "wan" "link_1000 tx rx"
 	ucidef_set_led_netdev "wan-amber" "WAN" "mdio-bus:00:amber:wan" "wan" "link_100 link_10 tx rx"
@@ -372,6 +414,16 @@ tplink,be450-ubi)
 	ucidef_set_led_netdev "br-lan" "lan" "blue:lan" "br-lan" "link tx rx"
 	ucidef_set_led_netdev "wlan2g" "WLAN2G" "blue:wlan-2ghz" "phy0.0-ap0"
 	ucidef_set_led_netdev "wlan5g" "WLAN5G" "blue:wlan-5ghz" "phy0.1-ap0"
+	;;
+tplink,ex820v)
+	ucidef_set_led_netdev "wan" "WAN" "blue:wan" "eth1" "link tx rx"
+	ucidef_set_led_netdev "lan1" "LAN1" "blue:lan-1" "lan1" "link tx rx"
+	ucidef_set_led_netdev "lan2" "LAN2" "blue:lan-2" "lan2" "link tx rx"
+	ucidef_set_led_netdev "lan3" "LAN3" "blue:lan-3" "lan3" "link tx rx"
+	ucidef_set_led_netdev "lan4" "LAN4" "blue:lan-4" "lan4" "link tx rx"
+	ucidef_set_led_wlan "wlan2g" "WLAN2G" "blue:wlan-2ghz" "phy0tpt"
+	ucidef_set_led_wlan "wlan5g" "WLAN5G" "blue:wlan-5ghz" "phy1tpt"
+	ucidef_set_led_usbport "usb" "USB" "blue:usb" "usb1-port2" "usb2-port1"
 	;;
 tplink,fr365-v1)
 	ucidef_set_led_netdev "port2-green-act" "port-2" "green:port2_act" "port2" "link tx rx"
@@ -415,6 +467,9 @@ zbtlink,zbt-z8106ax-s|\
 zbtlink,zbt-z8106ax-t)
 	ucidef_set_led_netdev "wan" "wan" "amber:wan" "eth1" "link tx rx"
 	ucidef_set_led_netdev "mobile" "mobile" "green:mobile" "wwan" "link tx rx"
+	;;
+zbtlink,zbt-z8114ax-ds)
+	ucidef_set_led_netdev "mobile" "MOBILE" "green:mobile" "wwan" "link tx rx"
 	;;
 zyxel,ex5601-t0-stock|\
 zyxel,ex5601-t0-ubootmod)
