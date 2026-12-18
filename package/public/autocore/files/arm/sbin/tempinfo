@@ -1,0 +1,12 @@
+#!/bin/sh
+
+cpu="$(awk '$1 ~ /^-?[0-9]+$/ { printf "%.1f°C", $1 / 1000 }' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+wifi=""
+# ath11k 为每个无线 PHY 注册独立的温度传感器。
+for sensor in /sys/class/ieee80211/phy*/hwmon*/temp1_input; do
+	[ -r "$sensor" ] || continue
+	temp="$(awk '$1 ~ /^-?[0-9]+$/ { printf "%.1f°C", $1 / 1000 }' "$sensor" 2>/dev/null)"
+	[ -n "$temp" ] && wifi="$wifi $temp"
+done
+
+printf '%s%s' "${cpu:+CPU: $cpu}" "${wifi:+${cpu:+ }WiFi:$wifi}"
