@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=autocore
-PKG_RELEASE:=$(COMMITCOUNT)
+PKG_RELEASE:=3
 
 include $(INCLUDE_DIR)/package.mk
 
