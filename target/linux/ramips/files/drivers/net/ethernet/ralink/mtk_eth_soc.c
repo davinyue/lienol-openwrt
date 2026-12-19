@@ -1793,10 +1793,14 @@ static int fe_probe(struct platform_device *pdev)
 		if (err)
 			return err;
 
-		ports_np = of_get_available_child_by_name(priv->switch_np,
-							  "ports");
-		priv->dsa_switch = !!ports_np;
-		of_node_put(ports_np);
+		priv->dsa_switch = false;
+		for_each_available_child_of_node(priv->switch_np, ports_np) {
+			if (of_node_name_eq(ports_np, "ports")) {
+				priv->dsa_switch = true;
+				of_node_put(ports_np);
+				break;
+			}
+		}
 		if (priv->dsa_switch &&
 		    (!(priv->flags & FE_FLAG_HAS_SWITCH) ||
 		     !soc->switch_config)) {
