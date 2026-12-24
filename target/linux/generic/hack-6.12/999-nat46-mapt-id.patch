@@ -1,0 +1,63 @@
+Subject: ipv6: keep the MAP CE identifier across conntrack reassembly
+
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -62,6 +62,12 @@
+ 
+ config SKB_DECRYPTED
+ 	bool
++
++config NAT46_MAPT_ID
++	bool "Preserve NAT46 MAP-T fragment identifiers"
++	depends on IPV6
++	select SKB_EXTENSIONS
++	default n
+ 
+ config SKB_EXTENSIONS
+ 	bool
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4858,6 +4858,9 @@
+ 
+ #ifdef CONFIG_SKB_EXTENSIONS
+ enum skb_ext_id {
++#ifdef CONFIG_NAT46_MAPT_ID
++	SKB_EXT_MAPT_ID,
++#endif
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ 	SKB_EXT_BRIDGE_NF,
+ #endif
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -5090,6 +5090,9 @@
+ #define SKB_EXT_CHUNKSIZEOF(x)	(ALIGN((sizeof(x)), SKB_EXT_ALIGN_VALUE) / SKB_EXT_ALIGN_VALUE)
+ 
+ static const u8 skb_ext_type_len[] = {
++#ifdef CONFIG_NAT46_MAPT_ID
++	[SKB_EXT_MAPT_ID] = SKB_EXT_CHUNKSIZEOF(__be32),
++#endif
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ 	[SKB_EXT_BRIDGE_NF] = SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info),
+ #endif
+--- a/net/ipv6/ip6_output.c
++++ b/net/ipv6/ip6_output.c
+@@ -923,8 +923,17 @@
+ 		goto fail_toobig;
+ 	mtu -= hlen + sizeof(struct frag_hdr);
+ 
+-	frag_id = ipv6_select_ident(net, &ipv6_hdr(skb)->daddr,
+-				    &ipv6_hdr(skb)->saddr);
++#ifdef CONFIG_NAT46_MAPT_ID
++	/* Only nat46 tags locally translated MAP-T fragments. The first
++	 * fragment's extension survives normal conntrack reassembly.
++	 */
++	if (skb_ext_exist(skb, SKB_EXT_MAPT_ID)) {
++		frag_id = *(__be32 *)skb_ext_find(skb, SKB_EXT_MAPT_ID);
++		skb_ext_del(skb, SKB_EXT_MAPT_ID);
++	} else
++#endif
++		frag_id = ipv6_select_ident(net, &ipv6_hdr(skb)->daddr,
++					    &ipv6_hdr(skb)->saddr);
+ 
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+ 	    (err = skb_checksum_help(skb)))

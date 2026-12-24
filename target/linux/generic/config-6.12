@@ -3970,6 +3970,7 @@ CONFIG_MULTIUSER=y
 # CONFIG_MXM_WMI is not set
 # CONFIG_MYRI10GE is not set
 # CONFIG_NAMESPACES is not set
+# CONFIG_NAT46_MAPT_ID is not set
 # CONFIG_NATIONAL_PHY is not set
 # CONFIG_NATSEMI is not set
 # CONFIG_NAU7802 is not set

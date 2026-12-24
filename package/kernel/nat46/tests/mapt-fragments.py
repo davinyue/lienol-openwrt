@@ -4,6 +4,9 @@ Pass the module's add_dummy_header value (0 or 1). AF_PACKET deliberately
 bypasses any earlier conntrack reassembly. Requires ip and Python 3.
 Without --forward, route 64:ff9b::/96 through a device with MTU >= 3896
 (e.g. ip link set dummy0 mtu 9000) for single-packet capture.
+Optional --conntrack mode also requires nft, nf_tables and nft_ct, and
+a disposable VM without preexisting conntrack rules. It compares the
+same packets before and after activating real IPv6 defragmentation.
 Optional --forward mode needs a disposable VM with IPv6 forwarding,
 dummy0 up and a route for 64:ff9b::/96 via dummy0, a veth0/veth1 pair
 up with loopback up and DAD disabled on veth1, and net.ipv4.ipfrag_time=1.
@@ -16,7 +19,8 @@ from struct import pack, unpack
 
 DEV = "maptest0"
 DUMMY = int(sys.argv[1])
-FORWARD = "--forward" in sys.argv
+CT = "--conntrack" in sys.argv
+FORWARD = CT or "--forward" in sys.argv
 SRC = socket.inet_aton("192.0.2.1")
 
 
@@ -165,7 +169,28 @@ try:
             socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM) as tx:
         rx.bind(("dummy0" if FORWARD else DEV, ethertype))
         rx.settimeout(2)
-        if FORWARD:
+        if CT:
+            subprocess.run(["ip", "link", "set", "dummy0", "mtu", "1280"], check=True)
+            for tracking in (False, True):
+                if tracking:
+                    subprocess.run(["nft", "create", "table", "inet", "nat46_test"], check=True)
+                try:
+                    if tracking:
+                        subprocess.run(["nft", "-f", "-"], check=True, input=(
+                            b"add chain inet nat46_test f { type filter hook forward priority filter; }\n"
+                            b'add rule inet nat46_test f iifname "maptest0" ct state new counter\n'))
+                    for sport in (4096, 4416):
+                        for order in ([0], [2, 0, 1]):
+                            seq += 1
+                            exercise(tx, rx, seq, 17, order, sport, True, mtu=1280, blocks=80)
+                    if tracking:
+                        rules = subprocess.check_output(["nft", "list", "table", "inet", "nat46_test"])
+                        assert b"counter packets 4 bytes 15552" in rules, rules
+                finally:
+                    if tracking:
+                        subprocess.run(["nft", "delete", "table", "inet", "nat46_test"], check=True)
+            print("PASS conntrack", DUMMY)
+        elif FORWARD:
             for mtu in (1280, 1492, 1500):
                 subprocess.run(["ip", "link", "set", "dummy0", "mtu", str(mtu)], check=True)
                 for proto in (17, 6):
