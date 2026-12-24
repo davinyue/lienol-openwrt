@@ -2,6 +2,8 @@
 """Run as root in a disposable Linux VM with nat46 loaded.
 Pass the module's add_dummy_header value (0 or 1). AF_PACKET deliberately
 bypasses any earlier conntrack reassembly. Requires ip and Python 3.
+Without --forward, route 64:ff9b::/96 through a device with MTU >= 3896
+(e.g. ip link set dummy0 mtu 9000) for single-packet capture.
 Optional --forward mode needs a disposable VM with IPv6 forwarding,
 dummy0 up and a route for 64:ff9b::/96 via dummy0, a veth0/veth1 pair
 up with loopback up and DAD disabled on veth1, and net.ipv4.ipfrag_time=1.
@@ -24,13 +26,14 @@ def control(command):
 
 
 def checksum(data):
+    data += bytes(len(data) % 2)
     total = sum(unpack(f"!{len(data)//2}H", data))
     while total >> 16:
         total = (total & 65535) + (total >> 16)
     return total ^ 65535
 
 
-def forward(rx, dst, proto, segment, payload, mtu, psid):
+def forward(rx, dst, proto, segment, payload, mtu, psid, reassembled):
     # Capture actual Linux forwarding output and replay the IPv6 packets
     # into a separate receiving interface after the route decision.
     frames = []
@@ -55,8 +58,13 @@ def forward(rx, dst, proto, segment, payload, mtu, psid):
         if not off & 1:
             break
 
-    if len(segment) + 48 > 1280 and len(segment) + 40 <= mtu:
-        assert len(frames) == 1 and packet[6] == proto
+    if len(segment) + 40 <= mtu:
+        atomic = DUMMY and reassembled and len(segment) + 48 <= mtu
+        assert len(frames) == 1 and packet[6] == (44 if atomic else proto)
+    else:
+        assert len(frames) > 1
+    if fid is not None:
+        assert (fid >> 6) & 15 == psid and 1024 <= fid <= 65535, fid
     address = socket.inet_ntop(socket.AF_INET6, packet[24:40])
     with open("/sys/class/net/veth1/address") as f:
         mac = bytes.fromhex(f.read().strip().replace(":", ""))
@@ -82,9 +90,11 @@ def forward(rx, dst, proto, segment, payload, mtu, psid):
     print("delivered", DUMMY, mtu, proto, len(payload), len(frames), flush=True)
 
 
-def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0, blocks=1, incomplete=False):
+def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0, blocks=1, incomplete=False, length=None):
     dst = socket.inet_aton("198.51.100.4" if specific else "203.0.113.9")
     payload = bytes(range(48)) * blocks
+    if length:
+        payload = (bytes(range(48)) * 32)[:length - (8 if proto == 17 else 20)]
     if proto == 17:
         segment = pack("!HHHH", sport, 53, len(payload) + 8, 0) + payload
         pos = 6
@@ -96,6 +106,8 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0,
         segment = segment[:pos] + pack("!H", check) + segment[pos+2:]
 
     stride = {1: 24, 28: 480, 80: 1400}[blocks]
+    if length:
+        stride = 512
     if len(order) == 1:
         stride = len(segment)
     for index in order:
@@ -114,7 +126,7 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0,
         assert queues() == 0
         return
     if mtu:
-        return forward(rx, dst, proto, segment, payload, mtu, (sport >> 6) & 15)
+        return forward(rx, dst, proto, segment, payload, mtu, (sport >> 6) & 15, len(order) > 1)
     packet = rx.recv(65535)
     while packet[24:36] != socket.inet_pton(socket.AF_INET6, "64:ff9b::")[:12]:
         packet = rx.recv(65535)
@@ -123,7 +135,7 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0,
     psid = (sport >> 6) & 15 if specific else 0
     assert packet[22:24] == pack("!H", psid)
     assert packet[36:40] == dst
-    dummy = DUMMY and len(order) > 1 and len(segment) + 48 <= 1280
+    dummy = DUMMY and len(order) > 1
     assert packet[6] == (44 if dummy else proto)
     if dummy:
         nxt, _, off, fid = unpack("!BBHI", packet[40:48])
@@ -154,9 +166,13 @@ try:
         rx.bind(("dummy0" if FORWARD else DEV, ethertype))
         rx.settimeout(2)
         if FORWARD:
-            for mtu in (1280, 1500):
+            for mtu in (1280, 1492, 1500):
                 subprocess.run(["ip", "link", "set", "dummy0", "mtu", str(mtu)], check=True)
                 for proto in (17, 6):
+                    for length in (1232, 1233, 1452, 1453, 1460, 1461):
+                        for order in ([0], [2, 0, 1]):
+                            seq += 1
+                            exercise(tx, rx, seq, proto, order, 4416, True, mtu=mtu, length=length)
                     for blocks in (1, 28, 80):
                         for order in ([0, 1, 2], [2, 0, 1]):
                             seq += 1

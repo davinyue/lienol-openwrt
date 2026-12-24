@@ -1,22 +1,238 @@
-Subject: nat46: avoid nested Fragment headers after IPv4 reassembly
-
-Keep the optional CE identifier on packets safe for every IPv6 link.
-Let IPv6 forwarding supply the only fragment header on larger packets.
+Subject: nat46: use the translated route MTU and one CE identifier per datagram
 
 --- a/nat46/modules/nat46-core.c
 +++ b/nat46/modules/nat46-core.c
-@@ -2572,7 +2572,13 @@
+@@ -32,7 +32,7 @@
+ 
+ #include "nat46-glue.h"
+ #include "nat46-core.h"
+-static DEFINE_SPINLOCK(port_id_lock);
++#include <linux/netfilter_ipv6.h>
+ #include "nat46-module.h"
+ 
+ static void
+@@ -2433,76 +2433,88 @@
+ }
+ EXPORT_SYMBOL(xlate_4_to_6);
+ 
+-/* Return the port number from CE's port set */
+-static uint16_t nat46_get_ce_port(nat46_xlate_rulepair_t *pair, uint16_t sport)
++/* RFC 7599 section 10.3: the low 16 bits survive BR translation.
++ * Zero is a valid identifier when the exclusion offset is zero.
++ */
++static int nat46_get_ce_port(const nat46_xlate_rulepair_t *pair, uint16_t sport)
+ {
+-	/*
+-	 * 'psid_bits_len' represents number of bits in PSID.
+-	 * 'offset' represents offset of PSID in a port number.
+-	 */
+-	uint8_t psid_bits_len, offset;
+-	uint16_t port_set_bitmask;
+-
+-	/*
+-	 * 'psid16' represent PSID value.
+-	 * 'm' represents number of bits in excluded port set.
+-	 * 'a' represents number of bits in a 16-bit port number after PSID.
+-	 *     It is used to control number of port in one contiguous port set.
+-	 *
+-	 * Name of a variable 'a' and 'm' is as per Appendix B of [RFC7597].
+-	 */
+-	uint16_t psid16, value, m, a;
+-	nat46_xlate_rule_t *rule;
++	static atomic_t sequence = ATOMIC_INIT(0);
++	const nat46_xlate_rule_t *rule = &pair->local;
++	int bits = rule->ea_len + rule->v4_pref_len - IPV4_BITS_MAX;
++	int offset = rule->psid_offset;
++	unsigned int low, psid, groups, index, group;
+ 
+-	/* stores to last port number from CE's port set */
+-	static uint16_t port_num;
++	if (rule->style != NAT46_XLATE_MAP || bits <= 0 || bits > 16 ||
++	    offset < 0 || offset > 16 - bits)
++		return -1;
+ 
+-	rule = &pair->local;
+-	offset = rule->psid_offset;
++	low = 16 - offset - bits;
++	psid = ntohs(sport) & (((1U << bits) - 1) << low);
++	groups = offset ? (1U << offset) - 1 : 1;
++	index = (unsigned int)atomic_inc_return(&sequence) - 1;
++	group = offset ? 1 + ((index >> low) % groups) : 0;
++	return (group << (16 - offset)) | psid | (index & ((1U << low) - 1));
++}
+ 
+-	if (rule->ea_len + rule->v4_pref_len > IPV4_BITS_MAX) {
+-		psid_bits_len = rule->ea_len - (IPV4_BITS_MAX - rule->v4_pref_len);
+-	} else {
+-		return 0;
+-	}
+-	a = PSID_LEN_MAX - offset - psid_bits_len;
+-	psid16 = (ntohs(sport) >> a) & (0xffff >> (PSID_LEN_MAX - psid_bits_len));
++/* Look up the translated input route, including iif and mark, but leave
++ * the final forwarding decision to the normal receive path. Never carry
++ * the temporary route (or a stale IPv4 dst) through netif_rx().
++ */
++static unsigned int nat46_mapt_mtu(struct sk_buff *skb)
++{
++	const struct nf_ipv6_ops *ops;
++	unsigned int mtu = IPV6_MIN_MTU;
+ 
+-	spin_lock(&port_id_lock);
++	skb_dst_drop(skb);
++	rcu_read_lock();
++	ops = nf_get_ipv6_ops();
++	if (ops) {
++		IP6CB(skb)->iif = skb->dev->ifindex;
++		ops->route_input(skb);
++		if (skb_dst(skb) && !skb_dst(skb)->error)
++			mtu = max_t(unsigned int, mtu, dst_mtu(skb_dst(skb)));
++		skb_dst_drop(skb);
++	}
++	rcu_read_unlock();
++	return mtu;
++}
++
++/* Use the kernel's fragment builder once, after computing the full
++ * transport checksum. The compatibility dummy is only for reassembled
++ * traffic and only if it fits without forcing additional fragmentation.
++ */
++static bool nat46_mapt_fragments(struct sk_buff *skb, bool dummy,
++				const nat46_xlate_rulepair_t *pair, uint16_t sport, __be16 id)
++{
++	struct ipv6hdr *hdr = ipv6_hdr(skb);
++	struct ip6_frag_state state;
++	unsigned int mtu;
++	int ce;
+ 
+-	/* Start case */
+-	if (0 == port_num) {
+-		m = (offset) ? 1 : 0;
+-		port_num = (m << (PSID_LEN_MAX - offset)) | (psid16 << a);
+-		value = port_num;
+-		spin_unlock(&port_id_lock);
+-		return value;
+-	}
+-
+-	/* End of one port set */
+-	port_set_bitmask = (1 << a) - 1;
+-	value = port_num & port_set_bitmask;
+-	if (0 == (value ^ port_set_bitmask)) {
+-		m = port_num >> (PSID_LEN_MAX - offset);
+-		m++;
+-		/* End case */
+-		if (m >= (1 << offset)) {
+-			m = (offset) ? 1 : 0;
+-		}
+-		port_num = (m << (PSID_LEN_MAX - offset)) | (psid16 << a);
+-		value = port_num;
+-		spin_unlock(&port_id_lock);
+-		return value;
+-	}
++	if (!dummy && skb->len <= IPV6_MIN_MTU)
++		return false;
++	mtu = nat46_mapt_mtu(skb);
++	if (skb->len <= mtu && (!dummy || skb->len + sizeof(struct frag_hdr) > mtu))
++		return false;
+ 
+-	/* Consecutive datagrams may belong to different CEs or rules. */
+-	port_num = ((port_num + 1) & port_set_bitmask) | (psid16 << a) |
+-		   (port_num & (0xffffU << (PSID_LEN_MAX - offset)));
+-	if (offset && !(port_num >> (PSID_LEN_MAX - offset)))
+-		port_num |= 1U << (PSID_LEN_MAX - offset);
+-	value = port_num;
+-	spin_unlock(&port_id_lock);
+-	return value;
++	ce = nat46_get_ce_port(pair, sport);
++	ip6_frag_init(skb, sizeof(*hdr), mtu - sizeof(*hdr) - sizeof(struct frag_hdr),
++		      0, LL_MAX_HEADER, &hdr->nexthdr, hdr->nexthdr,
++		      htonl(ce < 0 ? ntohs(id) : ce), &state);
++	while (state.left) {
++		struct sk_buff *frag = ip6_frag_next(skb, &state);
++
++		if (IS_ERR(frag))
++			break;
++		/* A later policy route with a smaller MTU must send PTB,
++		 * never wrap this fragment in another Fragment header.
++		 */
++		frag->ignore_df = 0;
++		nat46_netdev_count_xmit(frag, frag->dev);
++		netif_rx(frag);
++	}
++	consume_skb(skb);
++	return true;
+ }
+ 
+ int nat46_ipv4_input(struct sk_buff *old_skb) {
+@@ -2515,6 +2527,7 @@
+   int flowlabel = 0;
+   int check_for_l4 = 0;
+   int having_l4 = 0;
++  bool reassembled = false;
+   int add_frag_header = 0;
+   int v4packet_l3size = 0;
+   int v6packet_l3size = 0;
+@@ -2571,12 +2584,7 @@
+     l4_payload_len = ntohs(hdr4->tot_len) - v4packet_l3size;
      skb_set_transport_header(old_skb, v4packet_l3size);
      check_for_l4 = 1;
-     if (0 == (ntohs(hdr4->frag_off) & IP_DF)) {
+-    if (0 == (ntohs(hdr4->frag_off) & IP_DF)) {
 -      if (add_dummy_header) {
-+      /* The egress route is not known until after netif_rx(). An
-+       * atomic header on a packet that needs forwarding fragmentation
-+       * would be wrapped in a second Fragment header. Only synthesize
-+       * one when it fits even the IPv6 minimum link MTU.
-+       */
-+      if (add_dummy_header &&
-+          IPV6HDRSIZE + sizeof(struct frag_hdr) + l4_payload_len <= IPV6_MIN_MTU) {
-         add_frag_header = 1;
-       }
-       old_skb->ignore_df = 1;
+-        add_frag_header = 1;
+-      }
+-      old_skb->ignore_df = 1;
+-    }
++    reassembled = true;
+   } else {
+     add_frag_header = 1;
+     if (0 == (ntohs(hdr4->frag_off) & 0x1FFF)) {
+@@ -2693,42 +2701,23 @@
+ 
+   if (add_frag_header) {
+     struct frag_hdr *fh = (struct frag_hdr*)(hdr6 + 1);
+-    uint16_t ce_port_num = 0;
+-
+-    /* Flag to represent whether PSID is assigned to MAP-T node or not */
+-    bool is_psid = false;
+-
+     fh->frag_off = htons(((ntohs(frag_off) >> 13) & 7) + ((ntohs(frag_off) & 0x1FFF) << 3));
+     fh->nexthdr = protocol;
+ 
+-    /*
+-     * PSID assigned MAP-T node will have non-zero ea_len and we are currently
+-     * only supporting NAT46_XLATE_MAP as the CE's rule style.
+-     */
+-    is_psid = (apair.local.style == NAT46_XLATE_MAP) && apair.local.ea_len;
+-    if (is_psid) {
+-      ce_port_num = nat46_get_ce_port(&apair, sport);
+-      nat46debug(10, "\n ce port number is %02x\n", ce_port_num);
+-
+-      /* Assign CE's port number as the fragment identifier */
+-      if (ce_port_num) {
+-        fh->identification = htonl(ce_port_num);
+-      } else {
+-        fh->identification = htonl(ntohs(id));
+-      }
+-    } else {
+-      fh->identification = htonl(ntohs(id));
+-    }
+-
+-
++    /* Opaque fragments have no reliable transport port. */
++    fh->identification = htonl(ntohs(id));
+   }
+   ip6_update_csum(old_skb, hdr6, v4saddr, v4daddr, add_frag_header);
+ 
+   hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : protocol;
+ 
+ 
+-  // FIXME: check if you can not fit the packet into the cached MTU
+-  // if (dst_mtu(skb_dst(old_skb))==0) { }
++  old_skb->ignore_df = !add_frag_header && !(ntohs(frag_off) & IP_DF);
++  if (old_skb->ignore_df && !skb_is_gso(old_skb) &&
++      nat46_mapt_fragments(old_skb, reassembled && add_dummy_header, &apair, sport, id)) {
++    err = 1;
++    goto done;
++  }
+ 
+   nat46debug(5, "about to send v6 packet, flags: %02x",  IPCB(old_skb)->flags);
+   nat46_netdev_count_xmit(old_skb, old_skb->dev);
