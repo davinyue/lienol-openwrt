@@ -2,14 +2,19 @@
 """Run as root in a disposable Linux VM with nat46 loaded.
 Pass the module's add_dummy_header value (0 or 1). AF_PACKET deliberately
 bypasses any earlier conntrack reassembly. Requires ip and Python 3.
+Optional --forward mode needs a disposable VM with IPv6 forwarding,
+dummy0 up and a route for 64:ff9b::/96 via dummy0, a veth0/veth1 pair
+up with loopback up and DAD disabled on veth1, and net.ipv4.ipfrag_time=1.
 """
 import socket
 import subprocess
 import sys
+import time
 from struct import pack, unpack
 
 DEV = "maptest0"
 DUMMY = int(sys.argv[1])
+FORWARD = "--forward" in sys.argv
 SRC = socket.inet_aton("192.0.2.1")
 
 
@@ -25,9 +30,61 @@ def checksum(data):
     return total ^ 65535
 
 
-def exercise(tx, rx, ident, proto, order, sport, specific, zero=False):
+def forward(rx, dst, proto, segment, payload, mtu, psid):
+    # Capture actual Linux forwarding output and replay the IPv6 packets
+    # into a separate receiving interface after the route decision.
+    frames = []
+    offset = 0
+    fid = None
+    while True:
+        packet = rx.recv(65535)
+        if packet[24:40] != socket.inet_pton(socket.AF_INET6, "64:ff9b::")[:12] + dst:
+            continue
+        assert len(packet) <= mtu
+        assert packet[22:24] == pack("!H", psid)
+        frames.append(packet)
+        if packet[6] != 44:
+            assert packet[6] == proto and not offset
+            break
+        nxt, _, off, ident = unpack("!BBHI", packet[40:48])
+        assert nxt == proto, ("nested header", nxt, proto)
+        assert off & 0xfff8 == offset
+        assert fid is None or fid == ident
+        fid = ident
+        offset += len(packet) - 48
+        if not off & 1:
+            break
+
+    if len(segment) + 48 > 1280 and len(segment) + 40 <= mtu:
+        assert len(frames) == 1 and packet[6] == proto
+    address = socket.inet_ntop(socket.AF_INET6, packet[24:40])
+    with open("/sys/class/net/veth1/address") as f:
+        mac = bytes.fromhex(f.read().strip().replace(":", ""))
+    subprocess.run(["ip", "-6", "addr", "add", address + "/128", "dev", "veth1"], check=True)
+    try:
+        # Allow the new local route to settle before replay.
+        time.sleep(0.1)
+        kind = socket.SOCK_DGRAM if proto == 17 else socket.SOCK_RAW
+        with socket.socket(socket.AF_INET6, kind, proto) as receiver, \
+                socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM) as replay:
+            receiver.bind(("::", 53 if proto == 17 else 0))
+            receiver.settimeout(2)
+            for frame in frames:
+                replay.sendto(frame, ("veth0", 0x86dd, 0, 0, mac))
+            result = receiver.recv(65535)
+            if proto == 17:
+                assert result == payload
+            else:
+                assert result[:16] == segment[:16] and result[18:] == segment[18:]
+                assert checksum(packet[8:40] + pack("!II", len(result), proto) + result) == 0
+    finally:
+        subprocess.run(["ip", "-6", "addr", "del", address + "/128", "dev", "veth1"], check=True)
+    print("delivered", DUMMY, mtu, proto, len(payload), len(frames), flush=True)
+
+
+def exercise(tx, rx, ident, proto, order, sport, specific, zero=False, *, mtu=0, blocks=1, incomplete=False):
     dst = socket.inet_aton("198.51.100.4" if specific else "203.0.113.9")
-    payload = bytes(range(48)) * (80 if ident == 104 else 1)
+    payload = bytes(range(48)) * blocks
     if proto == 17:
         segment = pack("!HHHH", sport, 53, len(payload) + 8, 0) + payload
         pos = 6
@@ -38,7 +95,7 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False):
         check = checksum(SRC + dst + pack("!HH", proto, len(segment)) + segment)
         segment = segment[:pos] + pack("!H", check) + segment[pos+2:]
 
-    stride = 1400 if len(segment) > 1400 else 24
+    stride = {1: 24, 28: 480, 80: 1400}[blocks]
     if len(order) == 1:
         stride = len(segment)
     for index in order:
@@ -48,6 +105,16 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False):
         ip = pack("!BBHHHBBH", 0x45, 0, 20 + len(block), ident, flags, 64, proto, 0) + SRC + dst
         tx.sendto(ip[:10] + pack("!H", checksum(ip)) + ip[12:] + block, (DEV, 0x0800))
 
+    if incomplete:
+        def queues():
+            with open("/proc/net/sockstat") as f:
+                return int(next(line for line in f if line.startswith("FRAG:")).split()[2])
+        assert queues() == 1
+        time.sleep(2)
+        assert queues() == 0
+        return
+    if mtu:
+        return forward(rx, dst, proto, segment, payload, mtu, (sport >> 6) & 15)
     packet = rx.recv(65535)
     while packet[24:36] != socket.inet_pton(socket.AF_INET6, "64:ff9b::")[:12]:
         packet = rx.recv(65535)
@@ -56,7 +123,7 @@ def exercise(tx, rx, ident, proto, order, sport, specific, zero=False):
     psid = (sport >> 6) & 15 if specific else 0
     assert packet[22:24] == pack("!H", psid)
     assert packet[36:40] == dst
-    dummy = DUMMY and len(order) > 1
+    dummy = DUMMY and len(order) > 1 and len(segment) + 48 <= 1280
     assert packet[6] == (44 if dummy else proto)
     if dummy:
         nxt, _, off, fid = unpack("!BBHI", packet[40:48])
@@ -80,15 +147,29 @@ try:
                 f"local.v6 2001:db8::/48 local.ea-len {ea} local.psid-offset 6 "
                 f"remote.style RFC6052 remote.v4 {net} remote.v6 64:ff9b::/96")
     subprocess.run(["ip", "link", "set", DEV, "up"], check=True)
-    with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x86dd)) as rx, \
+    seq = 200
+    ethertype = 3 if FORWARD else 0x86dd
+    with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(ethertype)) as rx, \
             socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM) as tx:
-        rx.bind((DEV, 0x86dd))
+        rx.bind(("dummy0" if FORWARD else DEV, ethertype))
         rx.settimeout(2)
-        exercise(tx, rx, 101, 17, [2, 0, 1], 4416, True, True)
-        exercise(tx, rx, 102, 6, [0, 1, 2], 4608, True)
-        exercise(tx, rx, 103, 17, [1, 2, 0], 4416, False)
-        exercise(tx, rx, 104, 17, [1, 0, 2], 4416, True)
-        exercise(tx, rx, 105, 6, [0], 4608, True)
-    print("PASS add_dummy_header =", DUMMY)
+        if FORWARD:
+            for mtu in (1280, 1500):
+                subprocess.run(["ip", "link", "set", "dummy0", "mtu", str(mtu)], check=True)
+                for proto in (17, 6):
+                    for blocks in (1, 28, 80):
+                        for order in ([0, 1, 2], [2, 0, 1]):
+                            seq += 1
+                            exercise(tx, rx, seq, proto, order, 4416, True, mtu=mtu, blocks=blocks)
+            # No first fragment. Confirm that the kernel releases the queue.
+            exercise(tx, rx, 500, 17, [2, 1], 4416, True, incomplete=True)
+            print("PASS forwarding", DUMMY)
+        else:
+            exercise(tx, rx, 101, 17, [2, 0, 1], 4416, True, True)
+            exercise(tx, rx, 102, 6, [0, 1, 2], 4608, True)
+            exercise(tx, rx, 103, 17, [1, 2, 0], 4416, False)
+            exercise(tx, rx, 104, 17, [1, 0, 2], 4416, True, blocks=80)
+            exercise(tx, rx, 105, 6, [0], 4608, True)
+            print("PASS add_dummy_header =", DUMMY)
 finally:
     control(f"del {DEV}")

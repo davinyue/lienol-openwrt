@@ -1,0 +1,22 @@
+Subject: nat46: avoid nested Fragment headers after IPv4 reassembly
+
+Keep the optional CE identifier on packets safe for every IPv6 link.
+Let IPv6 forwarding supply the only fragment header on larger packets.
+
+--- a/nat46/modules/nat46-core.c
++++ b/nat46/modules/nat46-core.c
+@@ -2572,7 +2572,13 @@
+     skb_set_transport_header(old_skb, v4packet_l3size);
+     check_for_l4 = 1;
+     if (0 == (ntohs(hdr4->frag_off) & IP_DF)) {
+-      if (add_dummy_header) {
++      /* The egress route is not known until after netif_rx(). An
++       * atomic header on a packet that needs forwarding fragmentation
++       * would be wrapped in a second Fragment header. Only synthesize
++       * one when it fits even the IPv6 minimum link MTU.
++       */
++      if (add_dummy_header &&
++          IPV6HDRSIZE + sizeof(struct frag_hdr) + l4_payload_len <= IPV6_MIN_MTU) {
+         add_frag_header = 1;
+       }
+       old_skb->ignore_df = 1;
